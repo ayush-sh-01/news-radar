@@ -1,29 +1,242 @@
-name: radar
-on:
-  schedule:
-    - cron: "*/30 * * * *"
-  workflow_dispatch:
-permissions:
-  contents: write
-concurrency:
-  group: radar
-  cancel-in-progress: false
-jobs:
-  run:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install feedparser requests
-      - run: python radar.py
-        env:
-          TG_TOKEN: ${{ secrets.TG_TOKEN }}
-          TG_CHAT: ${{ secrets.TG_CHAT }}
-      - run: |
-          git config user.name "radar-bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add seen.json
-          git diff --staged --quiet || (git commit -m "update seen" && git push)
+import feedparser, requests, json, os, time, hashlib, html, calendar, urllib.parse
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+
+TOKEN = os.environ.get("TG_TOKEN", "").strip()
+CHAT = os.environ.get("TG_CHAT", "").strip()
+DRY_RUN = os.environ.get("DRY_RUN") == "1"                    # 1 = message nahi bhejega, sirf seen.json bharega
+WINDOW = os.environ.get("WINDOW", "2h")                       # kitni purani news tak dekhna hai (2h, 6h, 1d)
+MAX_PER_RUN = int(os.environ.get("MAX_PER_RUN", "25"))        # ek run mein max messages
+SEEN_FILE = Path("seen.json")
+
+KEYWORDS = {
+    "AI & Frontier Tech": [
+        "artificial intelligence breakthrough", "generative AI", "LLM model release",
+        "AI agents", "autonomous AI", "AGI artificial general intelligence",
+        "OpenAI", "ChatGPT", "Google DeepMind", "Gemini AI", "Anthropic Claude",
+        "Meta Llama", "xAI Grok", "Mistral AI", "Perplexity AI", "DeepSeek AI",
+        "Nvidia AI", "Blackwell GPU", "AI chip war", "semiconductor India",
+        "TSMC", "ASML", "AMD AI", "Intel crisis", "Qualcomm AI", "ARM Holdings",
+        "AI data center", "data center India", "AI infrastructure", "nuclear power data center",
+        "IndiaAI Mission", "Sovereign AI India", "Krutrim AI", "Sarvam AI",
+        "AI bubble", "AI valuation", "AI job impact", "AI layoffs", "AI regulation",
+        "AI safety", "humanoid robots", "Tesla Optimus", "Figure AI", "Boston Dynamics",
+        "quantum computing", "Neuralink", "brain computer interface", "Apple Intelligence",
+        "Microsoft Copilot", "deepfake scam", "cybersecurity breach", "cloud computing",
+    ],
+
+    "Indian Startups & Business": [
+        "Indian startup", "startup funding India", "unicorn startup India",
+        "startup IPO India", "startup shutdown India", "startup scandal India",
+        "startup layoffs India", "founder controversy India", "venture capital India",
+        "Peak XV Partners", "Accel India", "Blume Ventures", "Y Combinator India",
+        "Zomato", "Eternal Zomato", "Blinkit", "Zepto", "Swiggy Instamart",
+        "quick commerce India", "Flipkart", "Amazon India", "Meesho", "Nykaa",
+        "Myntra", "BigBasket", "FirstCry", "Lenskart", "boAt Aman Gupta", "Mamaearth",
+        "Paytm", "PhonePe", "Razorpay", "CRED", "Zerodha", "Nithin Kamath",
+        "Groww", "Upstox", "Angel One", "BharatPe", "Pine Labs", "Navi Sachin Bansal",
+        "PhysicsWallah", "Byju's crisis", "Unacademy", "Ola Electric", "Bhavish Aggarwal",
+        "Ather Energy", "EV market India", "Oyo Ritesh Agarwal", "Delhivery",
+        "Shiprocket", "Zoho Sridhar Vembu", "Freshworks", "Postman", "BrowserStack",
+        "Tata Group", "Tata Motors", "Tata Electronics", "TCS", "Titan Company",
+        "Air India", "IndiGo airlines", "SpiceJet crisis", "Akasa Air", "Indian aviation",
+        "Reliance Industries", "Jio", "Adani Group", "Mahindra", "Infosys", "Wipro",
+        "HCLTech", "ITC business", "HUL", "Maruti Suzuki", "Bajaj Auto",
+        "DMart Avenue Supermarts", "Haldiram deal", "Amul business",
+    ],
+
+    "Global Business & Tech Giants": [
+        "Elon Musk", "SpaceX", "Starship launch", "Starlink India", "Tesla",
+        "Apple business", "Google antitrust", "Microsoft", "Amazon AWS",
+        "Meta Platforms", "Netflix business model", "Uber", "Airbnb", "Spotify",
+        "Samsung", "Palantir", "Databricks", "Snowflake", "Stripe",
+        "business case study", "company turnaround", "corporate scandal",
+        "hostile takeover", "merger acquisition", "monopoly antitrust",
+        "supply chain shift", "China plus one India", "manufacturing in India",
+        "Make in India electronics", "Foxconn India", "Apple manufacturing India",
+    ],
+
+    "Economy & Market Moves": [
+        "RBI policy", "SEBI action", "stock market crash", "IPO listing India",
+        "Warren Buffett", "Berkshire Hathaway", "BlackRock", "Goldman Sachs report",
+        "Morgan Stanley India", "inflation India", "rupee dollar", "gold price surge",
+        "silver price surge", "crude oil impact India", "FII DII flows",
+        "US Fed interest rate", "global recession", "trade war tariffs",
+        "UPI transaction record", "digital rupee CBDC", "fintech regulation India",
+    ],
+
+    "Self-Improvement & Human Behavior": [
+        "human psychology study", "behavioral economics", "cognitive bias",
+        "decision making psychology", "dopamine detox science", "social media addiction study",
+        "attention span research", "habit formation science", "procrastination psychology",
+        "imposter syndrome", "overthinking psychology", "emotional intelligence",
+        "persuasion psychology", "negotiation tactics", "body language confidence",
+        "communication skills", "public speaking confidence", "high performers habits",
+        "founder mindset", "mental toughness", "stoicism philosophy",
+        "longevity science", "sleep science productivity", "burnout recovery",
+    ],
+
+    "Creator Economy & Podcasts": [
+        "YouTube algorithm update", "YouTube monetization", "creator economy India",
+        "podcast India", "Nikhil Kamath podcast", "Raj Shamani", "Think School",
+        "Dhruv Rathee", "Ranveer Allahbadia", "content creation AI",
+        "personal branding", "storytelling framework",
+    ],
+}
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+EMOJI = {
+    "AI & Frontier Tech": "🤖",
+    "Indian Startups & Business": "🚀",
+    "Global Business & Tech Giants": "🌍",
+    "Economy & Market Moves": "📈",
+    "Self-Improvement & Human Behavior": "🧠",
+    "Creator Economy & Podcasts": "🎙️",
+}
+
+
+def feed_url(q):
+    q = urllib.parse.quote(f"{q} when:{WINDOW}")
+    return f"https://news.google.com/rss/search?q={q}&hl=en-IN&gl=IN&ceid=IN:en"
+
+
+def h(link):
+    return hashlib.md5(link.encode()).hexdigest()[:16]
+
+
+def load_seen():
+    try:
+        return json.loads(SEEN_FILE.read_text())
+    except Exception:
+        return []
+
+
+def pub_ts(e):
+    t = e.get("published_parsed")
+    return calendar.timegm(t) if t else 0
+
+
+def fmt_time(ts):
+    if not ts:
+        return "time n/a"
+    return datetime.fromtimestamp(ts, IST).strftime("%d %b, %I:%M %p")
+
+
+def split_title(e):
+    """Google News title = 'Headline - Source'. Dono alag karo."""
+    title = e.get("title", "").strip()
+    src = (e.get("source") or {}).get("title", "")
+    if " - " in title:
+        head, tail = title.rsplit(" - ", 1)
+        return head.strip(), (src or tail.strip())
+    return title, src or "News"
+
+
+def build_message(it):
+    emoji = EMOJI.get(it["bucket"], "🔔")
+    return (
+        f"{emoji} <b>{html.escape(it['bucket'])}</b>  •  <i>{html.escape(it['kw'])}</i>\n\n"
+        f"<b>{html.escape(it['headline'])}</b>\n\n"
+        f"📰 {html.escape(it['source'])}   🕒 {fmt_time(it['ts'])}\n"
+        f"🔗 <a href=\"{html.escape(it['link'], quote=True)}\">Poori khabar padho</a>"
+    )
+
+
+def send(text):
+    for _ in range(3):
+        try:
+            r = requests.post(
+                f"https://api.telegram.org/bot{TOKEN}/sendMessage",
+                data={
+                    "chat_id": CHAT,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": "true",
+                },
+                timeout=20,
+            )
+        except requests.RequestException as ex:
+            print("Network error:", ex)
+            time.sleep(3)
+            continue
+        if r.status_code == 200:
+            return True
+        if r.status_code == 429:
+            wait = r.json().get("parameters", {}).get("retry_after", 5)
+            time.sleep(wait + 1)
+            continue
+        print("Telegram error:", r.status_code, r.text)
+        return False
+    return False
+
+
+def collect(seen, seen_list):
+    """Saare keywords check karo, sirf naye aur unique items lo."""
+    items, titles = [], set()
+    for bucket, kws in KEYWORDS.items():
+        for kw in kws:
+            try:
+                entries = feedparser.parse(feed_url(kw)).entries[:3]
+            except Exception:
+                continue
+            for e in entries:
+                link = e.get("link", "")
+                if not link:
+                    continue
+                key = h(link)
+                if key in seen:
+                    continue
+                headline, source = split_title(e)
+                tkey = headline.lower()[:60]
+                if tkey in titles:  # same headline, dusre outlet se
+                    seen.add(key)
+                    seen_list.append(key)
+                    continue
+                titles.add(tkey)
+                items.append({
+                    "key": key, "bucket": bucket, "kw": kw,
+                    "headline": headline, "source": source,
+                    "link": link, "ts": pub_ts(e),
+                })
+            time.sleep(0.3)  # Google News ko spam na lage
+    return items
+
+
+def main():
+    if not DRY_RUN and (not TOKEN or not CHAT or "YAHAN" in TOKEN):
+        print("ERROR: TG_TOKEN / TG_CHAT sahi set nahi hain.")
+        return
+
+    seen_list = load_seen()
+    seen = set(seen_list)
+    items = collect(seen, seen_list)
+
+    # Sabse nayi MAX_PER_RUN khabrein chuno, phir purani -> nayi order mein bhejo
+    # (taaki chat mein sabse latest khabar sabse neeche dikhe)
+    items.sort(key=lambda x: x["ts"], reverse=True)
+    chosen = items if DRY_RUN else items[:MAX_PER_RUN]
+    chosen.sort(key=lambda x: x["ts"])
+
+    sent = 0
+    if chosen and not DRY_RUN:
+        now = datetime.now(IST).strftime("%d %b, %I:%M %p")
+        send(f"📡 <b>News Radar</b> • {now}\n{len(chosen)} nayi khabrein 👇")
+        time.sleep(1.1)
+
+    for it in chosen:
+        if not DRY_RUN:
+            if not send(build_message(it)):
+                continue
+            time.sleep(1.1)  # Telegram rate limit se bachne ke liye
+        seen.add(it["key"])
+        seen_list.append(it["key"])
+        sent += 1
+
+    SEEN_FILE.write_text(json.dumps(seen_list[-10000:]))
+    print(f"{sent} items {'marked (dry run)' if DRY_RUN else 'sent'} (naye mile: {len(items)})")
+
+
+if __name__ == "__main__":
+    main()
